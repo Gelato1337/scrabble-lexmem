@@ -20,7 +20,23 @@
 // rack, so the position is skipped (no difference between rack sources there).
 // PLIES=n: simulate n plies after the candidate play wherever SIMMING_BOT would simulate fewer (4, 6: deeper lookahead with
 // the same static rollouts and leaf; 99: every rollout runs to the end of the game, so the value is the game's result).
-// Env: MODE SECS ITERS CANDS (default 5) WORKERS (default 8; one single-threaded simulation each) PLIES.
+//
+//	MODE=cover:    candidate coverage: are better plays hiding outside SIMMING_BOT's top 100? Three stages, every one a
+//	               fresh simulation (the game of a CGP is unseeded, so each stage draws new racks and bags: a play's value in a
+//	               later stage is not biased by its having been selected in an earlier one):
+//	               1. every legal play (up to COVER_MAX by static equity, default 2000), ITERS1 iterations (default 300);
+//	               2. the TOP2 best of stage 1 (default 24) + the COVER_IN best of stage 1 among the top 100 by static equity
+//	                  (default 8) + "plays", ITERS iterations;
+//	               3. the stage-2 best among the top 100 ("in"), the stage-2 best of all ("all") and "plays", ITERS3
+//	                  iterations (default 6000); with ITERSE > 0 (default 0) also ITERSE iterations of rollouts to the end
+//	                  of the game.
+//	               -> "nall" (legal plays simulated), "cover": per stage-2 play "p", "r" (rank by static equity, 1 = best;
+//	               <= 100 = inside SIMMING_BOT's list), "s" score, "t" tiles played, "x" exchange, "eq" static equity,
+//	               "w1" / "w2" / "e2" win probability and equity of stages 1 and 2, "w3" / "e3" / "we" of stage 3 (stage-3
+//	               plays only), "k" ("in", "all", "in,all", "" ).
+//
+// Env: MODE SECS ITERS CANDS (default 5) WORKERS (default 8; one single-threaded simulation each) PLIES
+// ITERS1 ITERS3 ITERSE COVER_MAX TOP2 COVER_IN (MODE=cover), EVALALL=1 (MODE=eval: "plays" may be any legal play).
 package main
 
 import (
@@ -70,8 +86,130 @@ type Out struct {
 	NKeep  int      `json:"nkeep,omitempty"`
 	Cands  []Cand   `json:"cands,omitempty"`
 	Miss   []string `json:"miss,omitempty"`
+	NAll   int      `json:"nall,omitempty"`
+	Cover  []CovP   `json:"cover,omitempty"`
 	Secs   float64  `json:"secs,omitempty"`
 	Err    string   `json:"err,omitempty"`
+}
+
+type CovP struct {
+	P  string  `json:"p"`
+	R  int     `json:"r"`
+	S  int     `json:"s"`
+	T  int     `json:"t"`
+	X  bool    `json:"x,omitempty"`
+	EQ float64 `json:"eq"`
+	W1 float64 `json:"w1"`
+	W2 float64 `json:"w2"`
+	E2 float64 `json:"e2"`
+	W3 float64 `json:"w3,omitempty"`
+	E3 float64 `json:"e3,omitempty"`
+	WE float64 `json:"we,omitempty"`
+	K  string  `json:"k,omitempty"`
+}
+
+var coverMax, iters1, iters3, itersE, top2, coverIn int
+var evalAll bool // EVALALL=1: MODE=eval finds "plays" among all legal plays, not only the top 100
+
+func desc(m *move.Move) string { return strings.TrimSpace(m.ShortDescription()) }
+
+// winEq: win probability and equity of every play of the last simulation.
+func winEq(tp *bot.BotTurnPlayer) (map[string][2]float64, []string) {
+	st, order := map[string][2]float64{}, []string{}
+	for _, sp := range tp.Simmer().PlaysByWinProb().PlaysNoLock() {
+		d := desc(sp.Move())
+		st[d] = [2]float64{sp.WinProb(), sp.EquityMean()}
+		order = append(order, d)
+	}
+	return st, order
+}
+
+// cover: MODE=cover (see the header).
+func cover(tp *bot.BotTurnPlayer, in In, out *Out, racks []montecarlo.InferredRack, iters int) error {
+	all := tp.GenerateMoves(coverMax)
+	out.NAll = len(all)
+	rank, byDesc := map[string]int{}, map[string]*move.Move{}
+	for i, m := range all {
+		rank[desc(m)], byDesc[desc(m)] = i+1, m
+	}
+	if err := tp.LexmemSim(context.Background(), out.Plies, all, racks, iters1); err != nil {
+		return err
+	}
+	s1, order := winEq(tp)
+	sel := map[string]bool{}
+	nTop, nIn := 0, 0
+	for _, d := range order {
+		if nTop < top2 {
+			sel[d] = true
+			nTop++
+		}
+		if rank[d] <= 100 && nIn < coverIn {
+			sel[d] = true
+			nIn++
+		}
+	}
+	given := []string{}
+	for _, want := range in.Plays {
+		if _, ok := byDesc[want]; ok {
+			sel[want] = true
+			given = append(given, want)
+		} else {
+			out.Miss = append(out.Miss, want)
+		}
+	}
+	pick := func(set map[string]bool) []*move.Move { // in static-equity order, so runs do not depend on map order
+		var ms []*move.Move
+		for _, m := range all {
+			if set[desc(m)] {
+				ms = append(ms, m)
+			}
+		}
+		return ms
+	}
+	if err := tp.LexmemSim(context.Background(), out.Plies, pick(sel), racks, iters); err != nil {
+		return err
+	}
+	s2, order2 := winEq(tp)
+	kind := map[string]string{}
+	for _, d := range order2 {
+		if rank[d] <= 100 {
+			kind[d] = "in"
+			break
+		}
+	}
+	if k := kind[order2[0]]; k != "" {
+		kind[order2[0]] = k + ",all"
+	} else {
+		kind[order2[0]] = "all"
+	}
+	sel3 := map[string]bool{}
+	for d := range kind {
+		sel3[d] = true
+	}
+	for _, d := range given {
+		sel3[d] = true
+	}
+	if err := tp.LexmemSim(context.Background(), out.Plies, pick(sel3), racks, iters3); err != nil {
+		return err
+	}
+	s3, _ := winEq(tp)
+	sE := map[string][2]float64{}
+	if itersE > 0 {
+		if err := tp.LexmemSim(context.Background(), 99, pick(sel3), racks, itersE); err != nil {
+			return err
+		}
+		sE, _ = winEq(tp)
+	}
+	for _, m := range pick(sel) {
+		d := desc(m)
+		c := CovP{P: d, R: rank[d], S: m.Score(), T: m.TilesPlayed(), X: m.Action() == move.MoveTypeExchange, EQ: m.Equity(),
+			W1: s1[d][0], W2: s2[d][0], E2: s2[d][1], K: kind[d]}
+		if sel3[d] {
+			c.W3, c.E3, c.WE = s3[d][0], s3[d][1], sE[d][0]
+		}
+		out.Cover = append(out.Cover, c)
+	}
+	return nil
 }
 
 func envI(k string, d int) int {
@@ -81,7 +219,8 @@ func envI(k string, d int) int {
 	return d
 }
 
-func run(conf *bot.BotConfig, in In, eval bool, secs float64, iters, ncand, plies int) (out Out) {
+func run(conf *bot.BotConfig, in In, mode string, secs float64, iters, ncand, plies int) (out Out) {
+	eval := mode == "eval"
 	out.ID = in.ID
 	defer func() {
 		if r := recover(); r != nil {
@@ -118,7 +257,18 @@ func run(conf *bot.BotConfig, in In, eval bool, secs float64, iters, ncand, plie
 		racks = append(racks, montecarlo.InferredRack{Leave: mls, Weight: 1})
 	}
 	out.NKeep = len(racks)
+	if mode == "cover" {
+		t0 := time.Now()
+		if err := cover(tp, in, &out, racks, iters); err != nil {
+			out.Err = err.Error()
+		}
+		out.Secs = time.Since(t0).Seconds()
+		return
+	}
 	moves := tp.GenerateMoves(100) // SIMMING_BOT's candidate list
+	if eval && evalAll {
+		moves = tp.GenerateMoves(1 << 20) // every legal play can be evaluated
+	}
 	out.NMoves = len(moves)
 	t0 := time.Now()
 	if eval {
@@ -170,7 +320,10 @@ func main() {
 	cfg.Load(os.Args[1:])
 	cfg.AdjustRelativePaths(filepath.Dir(ex))
 	conf := &bot.BotConfig{Config: *cfg, SimThreads: 1} // one shared config, built before the workers start (Config holds a lock)
-	eval := os.Getenv("MODE") == "eval"
+	mode := os.Getenv("MODE")
+	coverMax, iters1, iters3, itersE = envI("COVER_MAX", 2000), envI("ITERS1", 300), envI("ITERS3", 6000), envI("ITERSE", 0)
+	top2, coverIn = envI("TOP2", 24), envI("COVER_IN", 8)
+	evalAll = os.Getenv("EVALALL") == "1"
 	secs := 10.0
 	if v, err := strconv.ParseFloat(os.Getenv("SECS"), 64); err == nil {
 		secs = v
@@ -184,7 +337,7 @@ func main() {
 		go func() {
 			defer wg.Done()
 			for x := range in {
-				outc <- run(conf, x, eval, secs, iters, ncand, plies)
+				outc <- run(conf, x, mode, secs, iters, ncand, plies)
 			}
 		}()
 	}

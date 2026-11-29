@@ -1,0 +1,509 @@
+// lexmem_llm: a small Macondo service for the LLM experiments of scrabble-lexmem (eval/llm_reason.py, eval/llm_games.py).
+// One JSON request per stdin line, one JSON reply per stdout line ("err" set on failure).
+//
+//	{"op":"moves","cgp":C,"n":N}        legal plays of the player on turn, best first by static equity (all when N = 0)
+//	                                    -> "nall", "moves": [{"p" Macondo notation, "c" coordinates, "w" whole word, "s" score,
+//	                                    "eq" static equity, "lv" leave, "t" tiles played, "x" exchange}]
+//	{"op":"find","cgp":C,"move":M}      the legal play written as M -> "ok", "p", "s", "eq", "lv", "t" (or "err"). M is
+//	                                    coordinates + the whole word ("8H WORD", "H8 WORD"; letters already on the board
+//	                                    included, optionally in parentheses; lowercase = a blank), "exch ABC" / "exchange
+//	                                    ABC" ('?' = blank), or "pass". Several blank choices: the exact case wins, then equity.
+//	{"op":"sim","cgp":C,"secs":S,"cands":K,"okeep":[..]}
+//	                                    SIMMING_BOT's simulation (the top 100 plays by static equity; 2 plies, or the number of
+//	                                    unseen tiles when 9-14 are unseen; Stop99; THREADS threads) for S seconds; okeep as in
+//	                                    lexmem_simrack -> "best", "iters", "plies", "cands": [{"p","w","e","n","s","lv","ig"}].
+//	                                    At most 8 unseen tiles: no simulation; SIMMING_BOT's own endgame / pre-endgame solver
+//	                                    plays ("best", "solver": true).
+//	{"op":"new","seed":N}               a new game (bag seeded with N, as lexmem_search) -> "gid", "first" (player on turn)
+//	{"op":"state","gid":G}              -> "cgp" (player on turn, own rack only), "full" (both racks), "turn" (player on
+//	                                    turn), "racks", "scores", "bag", "over", "zeros"
+//	{"op":"play","gid":G,"move":M}      plays M (as in "find") for the player on turn -> "p", "s", "c" + "w" (whole word) or
+//	                                    "nx" (tiles exchanged)
+//	{"op":"bot","gid":G,"code":B,"secs":S}
+//	                                    the move bot B plays for the player on turn, played: HASTY_BOT (sees both racks, as in
+//	                                    Macondo's autoplay) or SIMMING_BOT (sees its own rack only) -> "p", "s"
+//
+// Env: THREADS (simulation threads, default 4). Data: Macondo's data directory next to bin/.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/domino14/word-golib/tilemapping"
+	"github.com/rs/zerolog"
+
+	"github.com/domino14/macondo/ai/bot"
+	"github.com/domino14/macondo/board"
+	"github.com/domino14/macondo/cgp"
+	"github.com/domino14/macondo/config"
+	"github.com/domino14/macondo/game"
+	pb "github.com/domino14/macondo/gen/api/proto/macondo"
+	"github.com/domino14/macondo/montecarlo"
+	"github.com/domino14/macondo/move"
+)
+
+type Req struct {
+	Op    string   `json:"op"`
+	CGP   string   `json:"cgp"`
+	N     int      `json:"n"`
+	Move  string   `json:"move"`
+	Secs  float64  `json:"secs"`
+	Cands int      `json:"cands"`
+	OKeep []string `json:"okeep"`
+	Seed  int64    `json:"seed"`
+	GID   int      `json:"gid"`
+	Code  string   `json:"code"`
+}
+
+type MoveOut struct {
+	P  string  `json:"p"`
+	C  string  `json:"c,omitempty"`
+	W  string  `json:"w,omitempty"`
+	S  int     `json:"s"`
+	EQ float64 `json:"eq"`
+	LV string  `json:"lv"`
+	T  int     `json:"t"`
+	X  bool    `json:"x,omitempty"`
+}
+
+type Cand struct {
+	P  string  `json:"p"`
+	W  float64 `json:"w"`
+	E  float64 `json:"e"`
+	N  int     `json:"n"`
+	S  int     `json:"s"`
+	LV string  `json:"lv"`
+	IG bool    `json:"ig,omitempty"`
+}
+
+type Resp struct {
+	Err    string    `json:"err,omitempty"`
+	NAll   int       `json:"nall,omitempty"`
+	Moves  []MoveOut `json:"moves,omitempty"`
+	OK     bool      `json:"ok,omitempty"`
+	P      string    `json:"p,omitempty"`
+	S      int       `json:"s,omitempty"`
+	EQ     float64   `json:"eq,omitempty"`
+	LV     string    `json:"lv,omitempty"`
+	T      int       `json:"t,omitempty"`
+	Best   string    `json:"best,omitempty"`
+	Iters  int       `json:"iters,omitempty"`
+	Plies  int       `json:"plies,omitempty"`
+	Solver bool      `json:"solver,omitempty"`
+	Cands  []Cand    `json:"cands,omitempty"`
+	GID    int       `json:"gid,omitempty"`
+	First  int       `json:"first"`
+	CGPOut string    `json:"cgp,omitempty"`
+	Full   string    `json:"full,omitempty"`
+	Turn   int       `json:"turn"`
+	Racks  []string  `json:"racks,omitempty"`
+	Scores []int     `json:"scores,omitempty"`
+	Bag    int       `json:"bag"`
+	Over   bool      `json:"over,omitempty"`
+	Zeros  int       `json:"zeros"`
+	Coords string    `json:"c,omitempty"`
+	Word   string    `json:"w,omitempty"`
+	NX     int       `json:"nx,omitempty"`
+}
+
+var (
+	cfg     *config.Config
+	conf    *bot.BotConfig
+	rules   *game.GameRules
+	games   = map[int]*game.Game{}
+	nextGID = 1
+)
+
+func letter(ml tilemapping.MachineLetter) byte {
+	if ml == 0 {
+		return '?'
+	}
+	if ml.IsBlanked() {
+		return byte('a' + int(ml.Unblank()) - 1)
+	}
+	return byte('A' + int(ml) - 1)
+}
+
+func rackStr(mw []tilemapping.MachineLetter) string {
+	var sb strings.Builder
+	for _, t := range mw {
+		sb.WriteByte(letter(t))
+	}
+	return sb.String()
+}
+
+// toCGP: the position for the player on turn; withOpp = also the opponent's rack (Macondo reads it as known)
+func toCGP(g *game.Game, withOpp bool) string {
+	bd := g.Board()
+	rows := make([]string, 15)
+	for r := 0; r < 15; r++ {
+		var sb strings.Builder
+		run := 0
+		for c := 0; c < 15; c++ {
+			ml := bd.GetLetter(r, c)
+			if ml == 0 {
+				run++
+				continue
+			}
+			if run > 0 {
+				sb.WriteString(strconv.Itoa(run))
+				run = 0
+			}
+			sb.WriteByte(letter(ml))
+		}
+		if run > 0 {
+			sb.WriteString(strconv.Itoa(run))
+		}
+		rows[r] = sb.String()
+	}
+	me := g.PlayerOnTurn()
+	opp := ""
+	if withOpp {
+		opp = rackStr(g.RackFor(1 - me).TilesOn())
+	}
+	return fmt.Sprintf("%s %s/%s %d/%d %d lex NWL23;", strings.Join(rows, "/"), rackStr(g.RackFor(me).TilesOn()), opp,
+		g.PointsFor(me), g.PointsFor(1-me), g.ScorelessTurns())
+}
+
+func desc(m *move.Move) string { return strings.TrimSpace(m.ShortDescription()) }
+
+// whole word of a tile play: played-through squares filled from the board
+func wholeWord(g *game.Game, m *move.Move) string {
+	r, c, vert := m.CoordsAndVertical()
+	var sb strings.Builder
+	for i, t := range m.Tiles() {
+		rr, cc := r, c+i
+		if vert {
+			rr, cc = r+i, c
+		}
+		if t == 0 {
+			t = g.Board().GetLetter(rr, cc)
+		}
+		sb.WriteByte(letter(t))
+	}
+	return sb.String()
+}
+
+func moveOut(g *game.Game, m *move.Move) MoveOut {
+	o := MoveOut{P: desc(m), S: m.Score(), EQ: m.Equity(), LV: m.LeaveString(), T: m.TilesPlayed()}
+	switch m.Action() {
+	case move.MoveTypePlay:
+		o.C = strings.Fields(o.P)[0]
+		o.W = wholeWord(g, m)
+	case move.MoveTypeExchange:
+		o.X = true
+	}
+	return o
+}
+
+func turnPlayer(g *game.Game, code pb.BotRequest_BotCode) (*bot.BotTurnPlayer, error) {
+	return bot.NewBotTurnPlayerFromGame(g, conf, code)
+}
+
+func parseCGP(s string) (*game.Game, error) {
+	pg, err := cgp.ParseCGP(cfg, s)
+	if err != nil {
+		return nil, err
+	}
+	pg.RecalculateBoard()
+	pg.SetBackupMode(game.InteractiveGameplayMode)
+	pg.SetStateStackLength(1)
+	return pg.Game, nil
+}
+
+// legal: every legal move of the player on turn (passes included), best first by static equity
+func legal(g *game.Game) ([]*move.Move, error) {
+	tp, err := turnPlayer(g.Copy(), pb.BotRequest_SIMMING_BOT)
+	if err != nil {
+		return nil, err
+	}
+	return tp.GenerateMoves(1 << 20), nil
+}
+
+var reExch = regexp.MustCompile(`(?i)^\(?\s*exch(?:ange)?\s+([A-Za-z?]+)\s*\)?$`)
+var rePlay = regexp.MustCompile(`^([0-9]{1,2}[A-Oa-o]|[A-Oa-o][0-9]{1,2})\s+([A-Za-z()?.]+)$`)
+
+func sortedUpper(s string) string {
+	b := []byte(strings.ToUpper(s))
+	sort.Slice(b, func(i, j int) bool { return b[i] < b[j] })
+	return string(b)
+}
+
+// find: the legal move written as s (see the header)
+func find(g *game.Game, s string) (*move.Move, error) {
+	s = strings.TrimSpace(strings.Trim(strings.TrimSpace(s), "\"'`"))
+	ms, err := legal(g)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(s, "pass") || strings.EqualFold(s, "(pass)") {
+		return move.NewPassMove(g.RackFor(g.PlayerOnTurn()).TilesOn(), g.Alphabet()), nil
+	}
+	if x := reExch.FindStringSubmatch(s); x != nil {
+		want := sortedUpper(x[1])
+		for _, m := range ms {
+			if m.Action() == move.MoveTypeExchange && sortedUpper(rackStr(m.Tiles())) == want {
+				return m, nil
+			}
+		}
+		return nil, fmt.Errorf("exchange %s is not legal here (tiles must be on your rack; at least 7 tiles must be in the bag)", x[1])
+	}
+	x := rePlay.FindStringSubmatch(s)
+	if x == nil {
+		return nil, fmt.Errorf("cannot read %q: write coordinates and the whole word (e.g. 8H WORD or H8 WORD), exch LETTERS, or pass", s)
+	}
+	coords := strings.ToUpper(x[1])
+	word := strings.NewReplacer("(", "", ")", "").Replace(x[2])
+	var best *move.Move
+	exact := false
+	for _, m := range ms {
+		if m.Action() != move.MoveTypePlay || strings.Fields(desc(m))[0] != coords {
+			continue
+		}
+		w := wholeWord(g, m)
+		if !strings.EqualFold(w, word) {
+			continue
+		}
+		ex := w == word
+		if best == nil || (ex && !exact) || (ex == exact && m.Equity() > best.Equity()) {
+			best, exact = m, ex
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("%s %s is not a legal play here (check the coordinates, the direction, that every letter you place is on your rack, and that every word formed is in NWL23)", coords, word)
+	}
+	return best, nil
+}
+
+func sim(r Req) (resp Resp) {
+	g, err := parseCGP(r.CGP)
+	if err != nil {
+		resp.Err = err.Error()
+		return
+	}
+	tp, err := turnPlayer(g, pb.BotRequest_SIMMING_BOT)
+	if err != nil {
+		resp.Err = err.Error()
+		return
+	}
+	resp.Plies = tp.LexmemSimPlies()
+	secs := r.Secs
+	if secs <= 0 {
+		secs = 10
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(secs*float64(time.Second)))
+	defer cancel()
+	if resp.Plies == 0 {
+		m, err := tp.BestPlay(ctx)
+		if err != nil {
+			resp.Err = err.Error()
+			return
+		}
+		resp.Best, resp.Solver = desc(m), true
+		return
+	}
+	var racks []montecarlo.InferredRack
+	for _, k := range r.OKeep {
+		mls, err := tilemapping.ToMachineLetters(k, g.Alphabet())
+		if err != nil {
+			resp.Err = "okeep: " + err.Error()
+			return
+		}
+		racks = append(racks, montecarlo.InferredRack{Leave: mls, Weight: 1})
+	}
+	moves := tp.GenerateMoves(100)
+	if err := tp.LexmemSim(ctx, resp.Plies, moves, racks, 0); err != nil {
+		resp.Err = err.Error()
+		return
+	}
+	sm := tp.Simmer()
+	resp.Iters = sm.Iterations()
+	resp.Best = desc(sm.WinningPlay().Move())
+	k := r.Cands
+	if k <= 0 {
+		k = 10
+	}
+	for i, sp := range sm.PlaysByWinProb().PlaysNoLock() {
+		if i >= k {
+			break
+		}
+		m := sp.Move()
+		resp.Cands = append(resp.Cands, Cand{P: desc(m), W: sp.WinProb(), E: sp.EquityMean(), N: sp.WinProbIterations(),
+			S: m.Score(), LV: m.LeaveString(), IG: sp.IsIgnored()})
+	}
+	return
+}
+
+func state(g *game.Game) Resp {
+	me := g.PlayerOnTurn()
+	return Resp{CGPOut: toCGP(g, false), Full: toCGP(g, true), Turn: me,
+		Racks:  []string{rackStr(g.RackFor(0).TilesOn()), rackStr(g.RackFor(1).TilesOn())},
+		Scores: []int{g.PointsFor(0), g.PointsFor(1)}, Bag: g.Bag().TilesRemaining(),
+		Over: g.Playing() == pb.PlayState_GAME_OVER, Zeros: g.ScorelessTurns()}
+}
+
+// playIn plays m -> "p", "s", and "c" + "w" (whole word) for a tile play or "nx" (number of tiles) for an exchange
+func playIn(g *game.Game, m *move.Move) Resp {
+	o := moveOut(g, m)
+	if err := g.PlayMove(m, true, 0); err != nil {
+		return Resp{Err: err.Error()}
+	}
+	r := Resp{P: o.P, S: o.S, Coords: o.C, Word: o.W}
+	if o.X {
+		r.NX = o.T
+	}
+	return r
+}
+
+func botPlay(g *game.Game, code string, secs float64) Resp {
+	switch code {
+	case "HASTY_BOT":
+		tp, err := turnPlayer(g.Copy(), pb.BotRequest_HASTY_BOT)
+		if err != nil {
+			return Resp{Err: err.Error()}
+		}
+		return playIn(g, tp.GenerateMoves(1)[0])
+	case "SIMMING_BOT":
+		r := sim(Req{CGP: toCGP(g, false), Secs: secs})
+		if r.Err != "" {
+			return r
+		}
+		m, err := find(g, r.Best)
+		if err != nil {
+			mm := r.Best // Macondo notation ('.' = played through): match it among the legal moves directly
+			ms, _ := legal(g)
+			for _, x := range ms {
+				if desc(x) == mm {
+					m, err = x, nil
+					break
+				}
+			}
+			if err != nil {
+				return Resp{Err: "bot move not found: " + mm}
+			}
+		}
+		return playIn(g, m)
+	}
+	return Resp{Err: "unknown bot " + code}
+}
+
+func handle(r Req) (resp Resp) {
+	defer func() {
+		if x := recover(); x != nil {
+			resp = Resp{Err: fmt.Sprintf("panic: %v", x)}
+		}
+	}()
+	switch r.Op {
+	case "moves", "find":
+		g, err := parseCGP(r.CGP)
+		if err != nil {
+			return Resp{Err: err.Error()}
+		}
+		if r.Op == "find" {
+			m, err := find(g, r.Move)
+			if err != nil {
+				return Resp{Err: err.Error()}
+			}
+			o := moveOut(g, m)
+			return Resp{OK: true, P: o.P, S: o.S, EQ: o.EQ, LV: o.LV, T: o.T}
+		}
+		ms, err := legal(g)
+		if err != nil {
+			return Resp{Err: err.Error()}
+		}
+		resp.NAll = len(ms)
+		for i, m := range ms {
+			if r.N > 0 && i >= r.N {
+				break
+			}
+			resp.Moves = append(resp.Moves, moveOut(g, m))
+		}
+		return
+	case "sim":
+		return sim(r)
+	case "new":
+		g, err := game.NewGame(rules, []*pb.PlayerInfo{{Nickname: "p1", RealName: "p1"}, {Nickname: "p2", RealName: "p2"}})
+		if err != nil {
+			return Resp{Err: err.Error()}
+		}
+		var sd [32]byte
+		binary.LittleEndian.PutUint64(sd[:], uint64(r.Seed))
+		g.SeedBag(sd)
+		g.StartGame()
+		g.SetBackupMode(game.InteractiveGameplayMode)
+		g.SetStateStackLength(1)
+		gid := nextGID
+		nextGID++
+		games[gid] = g
+		return Resp{GID: gid, First: g.PlayerOnTurn()}
+	case "state", "play", "bot":
+		g := games[r.GID]
+		if g == nil {
+			return Resp{Err: "no such game"}
+		}
+		switch r.Op {
+		case "state":
+			return state(g)
+		case "play":
+			if g.Playing() == pb.PlayState_GAME_OVER {
+				return Resp{Err: "game over"}
+			}
+			m, err := find(g, r.Move)
+			if err != nil {
+				return Resp{Err: err.Error()}
+			}
+			return playIn(g, m)
+		default:
+			if g.Playing() == pb.PlayState_GAME_OVER {
+				return Resp{Err: "game over"}
+			}
+			return botPlay(g, r.Code, r.Secs)
+		}
+	}
+	return Resp{Err: "unknown op " + r.Op}
+}
+
+func main() {
+	zerolog.SetGlobalLevel(zerolog.ErrorLevel)
+	ex, _ := os.Executable()
+	cfg = &config.Config{}
+	cfg.Load(nil)
+	cfg.AdjustRelativePaths(filepath.Dir(ex))
+	threads := 4
+	if v, err := strconv.Atoi(os.Getenv("THREADS")); err == nil {
+		threads = v
+	}
+	conf = &bot.BotConfig{Config: *cfg, SimThreads: threads}
+	var err error
+	rules, err = game.NewBasicGameRules(cfg, "NWL23", board.CrosswordGameLayout, "English", game.CrossScoreAndSet, game.VarClassic)
+	if err != nil {
+		panic(err)
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1<<22), 1<<24)
+	w := bufio.NewWriter(os.Stdout)
+	for sc.Scan() {
+		var r Req
+		var resp Resp
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			resp = Resp{Err: "bad request: " + err.Error()}
+		} else {
+			resp = handle(r)
+		}
+		b, _ := json.Marshal(resp)
+		w.Write(b)
+		w.WriteByte('\n')
+		w.Flush()
+	}
+}

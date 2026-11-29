@@ -1003,3 +1003,33 @@ seeds 777000), paired with the reference:
   errors); a per-move gain of this size is probably worth less than that per game (a rough estimate).
 - The reference agrees 65.4 % here and 65.5 % in the GPU jobs above (fp32 on CPU against bf16 on GPU).
 
+
+
+**Candidate coverage: are better plays hiding outside the teacher's list?** (`lumi/cand_cover.sh`, `eval/cand_cover.py`,
+`go/lexmem_simrack` MODE=cover; CPU job 24130466, about 90 core-h). The teacher (Macondo's SIMMING_BOT) simulates the top 100
+plays by static equity and prunes them as it goes. Here every legal play (up to 2000 by static equity, mean 742 per position)
+of the 2814 simulated rack-inference held-out positions (data/planinf_true.jsonl) is simulated with the opponent's TRUE kept
+tiles + a refill, in three fresh stages: all plays 300 iterations; the best 24 overall + the best 8 of the top 100 + the
+teacher's 10 s choice, 3000 iterations; then the best play of the top 100, the best play of all and the teacher's choice again
+from scratch (6000 iterations, 2 plies; and 1000 iterations of rollouts to the end of the game). The last stage does not reuse
+the samples that selected the plays. Win-% per decision, ± one standard error:
+
+| Comparison | 2 plies, true tiles | Rollouts to the end, true tiles |
+|---|---|---|
+| Best of all legal plays − best of the top 100 | +0.033 ± 0.009 | +0.035 ± 0.010 |
+| Best of the top 100 (true tiles, long simulation) − teacher's 10 s choice (reference) | +0.402 ± 0.033 | +0.464 ± 0.044 |
+
+| Tiles in the bag | Positions | Best of all − best of top 100 |
+|---|---|---|
+| > 60 | 747 | +0.000 ± 0.000 |
+| 31–60 | 984 | +0.003 ± 0.002 |
+| 8–30 | 821 | +0.026 ± 0.016 |
+| ≤ 7 | 262 | +0.260 ± 0.081 |
+
+- The best play is outside the top 100 in 48 of 2814 positions (1.7 %), by +1.9 ± 0.5 win-% where it is; equity −0.05 ± 0.04
+  points (the plays that win more score less).
+- They are short, low-scoring plays (1–4 tiles in 42 of the 48; static rank 101–200 in 29), almost all in the pre-endgame:
+  blocks and set-ups that only pay near the end. Exchanges outside the top 100 never came out ahead.
+- Widening the candidate list is worth about +0.03 win-% per decision over the whole game, a tenth of what the true rack plus a
+  long simulation is worth inside the top 100 (+0.40). Only in the pre-endgame (bag ≤ 7, 9 % of decisions) is it sizeable:
+  +0.26 ± 0.08 per decision. Both numbers use the true kept tiles, so they bound what a searcher without them can get.
