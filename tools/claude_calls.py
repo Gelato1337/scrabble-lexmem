@@ -129,9 +129,13 @@ def run_one(job, out_dir, model, effort):
         with lock:
             procs.add(p)
         timed_out = threading.Event()
-        def kill():  # a stalled call (seen: 2 hours with no output) must not hold a worker forever
+        def kill():  # a stalled call (seen: hours with no output after a dropped connection) must not hold a worker forever
             timed_out.set()
             p.terminate()
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()  # the CLI can ignore SIGTERM while its connection hangs
         timer = threading.Timer(CALL_TIMEOUT, kill)
         timer.start()
         p.stdin.write(job["prompt"])

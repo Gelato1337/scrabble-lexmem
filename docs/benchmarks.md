@@ -1033,3 +1033,25 @@ the samples that selected the plays. Win-% per decision, ± one standard error:
 - Widening the candidate list is worth about +0.03 win-% per decision over the whole game, a tenth of what the true rack plus a
   long simulation is worth inside the top 100 (+0.40). Only in the pre-endgame (bag ≤ 7, 9 % of decisions) is it sizeable:
   +0.26 ± 0.08 per decision. Both numbers use the true kept tiles, so they bound what a searcher without them can get.
+
+
+**Where does more thinking time pay?** (no new compute: the 3 s / 10 s / 30 s arms of the rack-modelling job 24004950, judged
+by the simulation with the true kept tiles, 6000 iterations; 2814 positions). Win-% per decision of the longer run's choice
+over the shorter one's, ± one standard error, split by tiles in the bag and by the gap between the 10 s run's top two plays:
+
+| Positions | n | 30 s − 10 s | 10 s − 3 s |
+|---|---|---|---|
+| All | 2814 | +0.049 ± 0.020 | +0.238 ± 0.032 |
+| Bag > 60 | 747 | +0.032 ± 0.017 | +0.150 ± 0.032 |
+| Bag 31–60 | 984 | +0.014 ± 0.019 | +0.169 ± 0.032 |
+| Bag 8–30 | 821 | +0.062 ± 0.028 | +0.198 ± 0.045 |
+| Bag ≤ 7 | 262 | +0.188 ± 0.177 | +0.876 ± 0.278 |
+| Top-two gap < 0.5 win-% | 1006 | +0.122 ± 0.049 | +0.191 ± 0.048 |
+| Gap 0.5–2 | 965 | +0.028 ± 0.018 | +0.309 ± 0.051 |
+| Gap 2–5 | 505 | −0.013 ± 0.042 | +0.201 ± 0.090 |
+| Gap ≥ 5 | 338 | −0.018 ± 0.018 | +0.234 ± 0.115 |
+
+- Going from 10 s to 30 s pays only where the 10 s run is undecided (top two within 0.5 win-%: +0.12 per decision) and,
+  noisily, in the pre-endgame; with a clear leader it gives nothing.
+- Going from 3 s to 10 s pays everywhere (+0.15 to +0.31; +0.88 in the pre-endgame). Taking time away from the clear
+  decisions to give it to the close ones would cost about as much as it gains: no budget-neutral gain is visible here.

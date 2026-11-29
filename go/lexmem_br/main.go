@@ -16,7 +16,8 @@
 //	          equity, K=0: all; the solver's move is added when not among them; sorted by win, then spread), "nsplit", "trueb" / "truer" (final spread on the true split of
 //	          the solver's move / of the best response)}
 //
-// Env: MODE, NGAMES (default 1000), SEED (777000), UNSEEN (7), K (0), SECS (solver seconds per move, default 20), WORKERS (8).
+// Env: MODE, NGAMES (default 1000), SEED (777000), UNSEEN (7), K (0), SECS (solver seconds per move, default 20).
+// One position at a time per process (the endgame solver's transposition table is global): parallelise with processes.
 package main
 
 import (
@@ -372,7 +373,9 @@ func main() {
 		gen(envI("NGAMES", 1000), int64(envI("SEED", 777000)), envI("UNSEEN", 7), w)
 		return
 	}
-	k, W := envI("K", 0), envI("WORKERS", 8)
+	// One position at a time: Macondo's endgame solver keeps ONE transposition table per process (a global), so solves in
+	// parallel goroutines overwrite each other's table (job 24134653: every position failed). Run several processes instead.
+	k, W := envI("K", 0), 1
 	in, outc := make(chan In, 64), make(chan Out, 64)
 	var wg sync.WaitGroup
 	for i := 0; i < W; i++ {
