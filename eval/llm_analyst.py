@@ -7,7 +7,9 @@ generate such candidate moves (rules are tested separately, not taken on trust).
   prompt   -> data/llm/analyst_jobs.jsonl (+ system / schema files)
   run      tools/claude_calls.py -> data/llm/out_analyst/results.jsonl
   show     prints the answer
-Env: MINGAIN (default 1.0), NOUT (positions of the first kind, default 14), NLATE (of the second kind, default 8), EFFORT (max)."""
+Env: MINGAIN (default 1.0), NOUT (positions of the first kind, default 14), NLATE (of the second kind, default 8), CHUNK (cases
+per call, default 8), EFFORT (default high; one call of 22 cases at max effort ran 35 min, 216k output tokens, then was flagged
+by the model's safeguards)."""
 import json, os, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import llm_reason as lr
@@ -75,15 +77,17 @@ def prompt():
                         name(better["p"]), better["s"], 100 * better.get("w3", 0.0), better["r"]))
     open(D + "system_analyst.txt", "w").write(SYSTEM)
     json.dump(SCHEMA, open(D + "schema_analyst.json", "w"))
+    ch = int(os.environ.get("CHUNK", 8))  # cases per call (one call with all 22 at max effort: 216k output tokens, then flagged)
     with open(D + "analyst_jobs.jsonl", "w") as f:
-        f.write(json.dumps(dict(job_id="analyst_1", system_file=D + "system_analyst.txt", schema_file=D + "schema_analyst.json",
-                                prompt="\n".join(parts))) + "\n")
-    print("%d cases -> %sanalyst_jobs.jsonl (%d characters)" % (len(parts), D, sum(map(len, parts))))
+        for k in range(0, len(parts), ch):
+            f.write(json.dumps(dict(job_id="analyst_p%d" % (k // ch), system_file=D + "system_analyst.txt",
+                                    schema_file=D + "schema_analyst.json", prompt="\n".join(parts[k:k + ch]))) + "\n")
+    print("%d cases in calls of %d -> %sanalyst_jobs.jsonl (%d characters)" % (len(parts), ch, D, sum(map(len, parts))))
 
 
 def run():
     sys.exit(subprocess.call([sys.executable, "-I", "tools/claude_calls.py", D + "analyst_jobs.jsonl", D + "out_analyst",
-                              "--model", lr.MODEL, "--effort", os.environ.get("EFFORT", "max"), "--workers", "1",
+                              "--model", lr.MODEL, "--effort", os.environ.get("EFFORT", "high"), "--workers", "3",
                               "--start-cap", "0.80", "--cap", "0.94"]))
 
 
@@ -92,7 +96,7 @@ def show():
         if not o.get("ok"):
             continue
         a = o["output"]
-        print("cost $%.2f list, %s output tokens\n" % (o.get("cost_usd_list") or 0, (o.get("usage") or {}).get("output_tokens")))
+        print("== %s: cost $%.2f list, %s output tokens\n" % (o["job_id"], o.get("cost_usd_list") or 0, (o.get("usage") or {}).get("output_tokens")))
         for c in a["cases"]:
             print("%6d  [%s] %s" % (c["id"], c["concept"], c["why"]))
         print()

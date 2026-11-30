@@ -226,7 +226,7 @@ def halt(msg):
         stop.set()
         with lock:
             for p in procs:
-                p.terminate()
+                p.kill()  # SIGKILL: the CLI can ignore SIGTERM, and a call left running kept spending to 101 % (Nov 30)
 
 
 def main():
