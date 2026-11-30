@@ -20,7 +20,7 @@ def won(sp):
 
 
 def analyze(path):
-    rows = [json.loads(l) for l in open(path)]
+    rows = [json.loads(l) for l in open(path) if l.startswith("{")]  # Macondo's pre-endgame solver can print a board to stdout
     ok = [o for o in rows if not o.get("err") and o.get("cands")]
     print("\n%s: %d positions (%d errors)" % (path, len(ok), len(rows) - len(ok)))
     dw = [100 * (o["cands"][0]["win"] - o["basew"]) for o in ok]

@@ -1055,3 +1055,56 @@ over the shorter one's, ± one standard error, split by tiles in the bag and by 
   noisily, in the pre-endgame; with a clear leader it gives nothing.
 - Going from 3 s to 10 s pays everywhere (+0.15 to +0.31; +0.88 in the pre-endgame). Taking time away from the clear
   decisions to give it to the close ones would cost about as much as it gains: no budget-neutral gain is visible here.
+
+
+**Claude Opus as the reasoner** (Mac: local Macondo build + Claude Code CLI on the subscription; `eval/llm_reason.py`,
+`eval/llm_agent.py`, `tools/scrabble_mcp.py`, `go/lexmem_llm`). 225 held-out positions in nine scenarios of 25 (pre-endgame,
+"the opponent's tiles matter" (the true-tile simulation prefers another move than the uniform one), close call, behind, ahead,
+awkward rack, power tiles, opening, random). Every setup sees the board, rack, scores, unseen tiles and the opponent's last
+play, and is told the opponent always plays its highest-equity move. Judge: the simulation with the opponent's TRUE kept tiles
+(6000 iterations, 2 plies; and 500 iterations of rollouts to the end). Baseline: the engine's own pick (Macondo's simulation,
+10 s on 8 threads, the analysis the engine setups saw). Win-% per decision, paired, ± one standard error:
+
+| Setup | Positions | vs engine, 2 plies | vs engine, to the end | Same move as engine | List cost per decision |
+|---|---|---|---|---|---|
+| Opus alone (finds its own words; legal first try 84 %) | 80 | −3.50 ± 0.95 | −3.64 ± 0.99 | 19 % | $0.22 |
+| Opus + top 40 legal moves by static equity | 225 | −0.79 ± 0.27 | −0.99 ± 0.30 | 59 % | $0.04 |
+| Top move by static equity (what HastyBot plays) | 225 | −0.83 ± 0.27 | −0.99 ± 0.31 | 60 % | |
+| Teacher (10 s, 1 thread) | 225 | −0.23 ± 0.08 | −0.21 ± 0.12 | 84 % | |
+| Opus + engine analysis + inferred opponent tiles, effort high | 225 | +0.08 ± 0.07 | +0.09 ± 0.08 | 97 % | $0.035 |
+| same, effort low | 225 | +0.04 ± 0.08 | +0.01 ± 0.11 | 93 % | $0.03 |
+| Opus agent with tools (legal moves with filters, simulate any moves with assumed opponent tiles, opponent replies), 3 scenarios | 75 | +0.54 ± 0.23 | +0.51 ± 0.24 | 75 % | $0.20 |
+| Engine with the inferred opponent tiles (no LLM), same 75 | 75 | +0.50 ± 0.27 | +0.46 ± 0.27 | 67 % | |
+| Agent − engine with inferred tiles (paired) | 75 | +0.04 ± 0.16 | +0.05 ± 0.15 | | |
+
+- Given the engine's analysis in one prompt, Opus defers to it (97 %) and proposes no move outside its list; effort does not
+  matter. With a static move list it plays like the list's top move; alone it is 3.5 win-% per decision worse than the engine.
+- As an agent it investigates (414 simulations, 231 reply checks over 75 positions; 186 legal moves of its own tested, 16–19
+  better than the engine's pick) and gains +0.54, all in the "tiles matter" scenario (+1.4 ± 0.6). The engine simulating with
+  the same inferred opponent tiles gains as much: the agent's gain is the rack inference, not the language model.
+- The 75 positions are chosen where gains are possible ("tiles matter" was selected for a true-tile disagreement), so these
+  numbers are not per-game rates. Spend: about $78 list in all, including two failed max-effort calls (one call alone: 128k
+  output tokens, 82 minutes; it took the 5-hour window to 101 % because the guard's SIGTERM was ignored; fixed).
+
+**Opus as offline analyst of the engine's misses** (`eval/llm_analyst.py`; 22 positions where the better move was outside the
+top 100 or the 10 s choice lost ≥ 5 win-% in the pre-endgame; three calls at effort high, $4.21). Its concepts, all late-game
+plans the two-ply simulation stops before: build your own (triple-word) bingo lane when far behind; when ahead, close lanes and
+run the bag down; a one-tile fish that keeps the bag alive; take the perishable points now and hold the play only you can make;
+a nine-timer set-up when holding a blank; count out-bingos for both sides. Each comes with a concrete candidate-generation rule
+(not yet tested). It also noted that in half of its cases the better move was already inside the top 100, so evaluation depth,
+not the candidate list, is what fails there.
+
+**Best response to HastyBot in the endgame** (`go/lexmem_br`, `lumi/endgame_br.sh`, `eval/endgame_br.py`; CPU job 24147490,
+~70 core-h). First position of HastyBot-vs-HastyBot games (seeds 900000+) with an empty bag, or with one tile in the bag, from
+the side on turn. Baseline: Macondo's solver for every move of ours (minimax endgame search / pre-endgame solver: perfect
+opponent assumed), 5 s per move. Best response: the first move (top 20 by static equity + the solver's; top 10 with a tile in the
+bag) whose deterministic playout against HastyBot (solver for us afterwards) ends best, averaged over the 8 possible bag tiles.
+
+| Position | n | Win-% gain per position | On the true bag tile | Spread gain | Loss → win / win → loss | Close (solver within 30) |
+|---|---|---|---|---|---|---|
+| Empty bag | 2954 | +1.03 ± 0.18 | +1.03 ± 0.18 | +4.4 ± 0.2 | 29 / 0 | +4.0 ± 0.7 (n=762) |
+| One tile in the bag | 250 | +5.50 ± 0.85 | +5.40 ± 1.53 | +13.3 ± 1.0 | 14 / 1 | +17.9 ± 2.5 (n=66) |
+
+- Not yet clean: the solver often hit its 5 s limit (thousands of time-outs in the logs), so part of the gain may make up for a
+  time-starved solver rather than exploit the opponent. Check with 30 s per move on the first 300 / 100 positions: job 24147957.
+- 1.6 % of empty-bag positions failed (a panic in the tool), 2 of 252 with a tile in the bag.

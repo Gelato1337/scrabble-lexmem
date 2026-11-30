@@ -4,7 +4,8 @@
 
 Usage: python3 -I run_calls.py JOBS_JSONL OUT_DIR [--model haiku] [--effort medium] [--workers 4]
 
-JOBS_JSONL lines: {"job_id", "system_file", "schema_file", "prompt"}.
+JOBS_JSONL lines: {"job_id", "system_file", "schema_file", "prompt", "extra_args"?} (extra_args: more CLI flags, e.g. an
+MCP server: ["--mcp-config", JSON, "--allowedTools", "mcp__name__*", "--max-turns", "40"]).
 OUT_DIR/results.jsonl gets one line per finished call (jobs already ok there are skipped);
 OUT_DIR/raw/<job>.jsonl keeps the full event stream.
 Guard: every call reports the subscription windows. Readings are shared between all runs on this
@@ -119,7 +120,7 @@ def run_one(job, out_dir, model, effort):
     cmd = [claude_bin(), "-p", "--model", model, "--effort", effort, "--tools", "", "--strict-mcp-config",
            "--setting-sources", "", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
            "--system-prompt", open(job["system_file"]).read(),
-           "--json-schema", json.dumps(json.load(open(job["schema_file"])))]
+           "--json-schema", json.dumps(json.load(open(job["schema_file"])))] + job.get("extra_args", [])
     raw_path = raw_file(out_dir, job["job_id"])
     t0 = time.time()
     rec = {"job_id": job["job_id"], "ok": False}

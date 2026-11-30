@@ -363,7 +363,9 @@ def make_retry(arm, effort):
 def judge():
     sc = load_jsonl(D + "scen.jsonl")
     E = {o["id"]: o for o in load_jsonl(D + "engine.jsonl")}
-    tags = sorted({os.path.basename(p)[4:] for p in os.listdir(D) if p.startswith("out_") and not p.endswith("_retry")})
+    EI = {o["id"]: o for o in load_jsonl(D + "engine_inf.jsonl")} if os.path.exists(D + "engine_inf.jsonl") else {}
+    tags = sorted({os.path.basename(p)[4:] for p in os.listdir(D) if p.startswith("out_") and not p.endswith("_retry")
+                   and p != "out_analyst"})
     eng = Engine(2)
     picks = {}  # id -> {label: Macondo notation}
     for s in sc:
@@ -371,6 +373,10 @@ def judge():
         P = picks.setdefault(i, {"teacher": s["teacher"]})
         if i in E and E[i]["sim"].get("best") and not E[i]["sim"].get("solver"):
             P["engine"] = E[i]["sim"]["best"]
+        if i in E and E[i]["moves"]:
+            P["static"] = E[i]["moves"][0]["p"]  # the top move by static equity (what HastyBot would play)
+        if i in EI and EI[i]["sim"].get("best") and not EI[i]["sim"].get("solver"):
+            P["engine_inf"] = EI[i]["sim"]["best"]  # the engine with the inferred opponent tiles (non-LLM control)
     legal_log = {}
     for tag in tags:
         R = results(tag)
@@ -393,7 +399,7 @@ def judge():
                     picks[i]["%s#prop%d" % (tag, k)] = rp["p"]
     with open(D + "judge_in.jsonl", "w") as f:
         for s in sc:
-            if not any(l not in ("teacher", "engine") for l in picks[s["id"]]):
+            if not any(l not in ("teacher", "engine", "static", "engine_inf") for l in picks[s["id"]]):
                 continue  # no model answer for this position yet
             pl = sorted(set(picks[s["id"]].values()))
             f.write(json.dumps(dict(id=s["id"], cgp=s["cgp"], okeep=s["okeep_true"], plays=pl)) + "\n")
@@ -450,6 +456,12 @@ def analyze():
                 m, se = ms(d)
                 row.append("%+5.1f+-%4.1f" % (m, se) if d else "          -")
             print("   %-22s " % l + " ".join(row))
+        for a_, b_ in (("agent_high", "engine_inf"), ("engine_inf", "engine")):
+            d = [100 * (J[i][P[a_]]["w"] - J[i][P[b_]]["w"]) for i, P in picks.items()
+                 if a_ in P and b_ in P and i in J and P[a_] in J[i] and P[b_] in J[i]]
+            if d:
+                m, se = ms(d)
+                print("   %s - %s (paired, same positions): %+.2f +- %.2f  (n=%d)" % (a_, b_, m, se, len(d)))
         props = [(i, l) for i, P in picks.items() for l in P if "#prop" in l]
         if props:
             better = [100 * (J[i][picks[i][l]]["w"] - J[i][picks[i]["engine"]]["w"]) for i, l in props
