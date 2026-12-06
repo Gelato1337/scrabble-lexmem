@@ -2,7 +2,7 @@
 same loss, optimiser, schedule and checks), each net with its own width, depth, learning rate and warm-up. The batches depend only
 on the dataset seed, NWORK and B (lexmem/policy.py MoveDataset), and every net is initialised under seed 0, so each net trains
 exactly as a single train/imitate.py run with its settings does. Net i sits on GPU i modulo the number of GPUs, one thread per net.
-Env: SWEEP="tag:D:LAYERS:LR:WARMUP ..." (space-separated); TRAIN, TEST, LEXICON, STEPS, B, TAU, MARGIN, NWORK, NEV, EVAL_EVERY, KPLY,
+Env: SWEEP="tag:D:LAYERS:LR:WARMUP[:ARCH] ..." (space-separated; ARCH ref (default), sq or sqgeo: lexmem/policy.py make_policy); TRAIN, TEST, LEXICON, STEPS, B, TAU, MARGIN, NWORK, NEV, EVAL_EVERY, KPLY,
 EXCH as in train/imitate.py; NGPU (GPUs to spread the nets over, default 1); MAXH (stop at step 400 if the whole run would take
 more than MAXH hours; 0 = never); STALL (no progress for this many seconds: print where every thread stands and stop, default 1200).
 Writes data/policy_<tag>.pt at every check."""
@@ -25,12 +25,12 @@ print(f"train games {len(games_tr)} test games {len(games_te)}; {ngpu} GPUs; {ST
 class Run: pass
 runs = []
 for i, c in enumerate(E("SWEEP").split()):
-    r = Run(); r.tag, D, L, lr, wu = c.split(":"); r.dev = f"cuda:{i % ngpu}" if ngpu else "cpu"; r.la = None
+    r = Run(); f = c.split(":"); r.tag, D, L, lr, wu = f[:5]; arch = f[5] if len(f) > 5 else "ref"; r.dev = f"cuda:{i % ngpu}" if ngpu else "cpu"; r.la = None
     torch.manual_seed(0); random.seed(0); np.random.seed(0)   # the start of a single train/imitate.py run of this shape
-    r.model = PolicyNet(lex, D=int(D), layers=int(L), use_lex=False).to(r.dev)
+    r.model = make_policy(lex, arch=arch, D=int(D), layers=int(L)).to(r.dev)   # arch ref = PolicyNet (train/imitate.py's net), sq / sqgeo = SqPolicyNet
     r.opt = torch.optim.AdamW(r.model.parameters(), lr=float(lr), weight_decay=0.01)
     r.sched = torch.optim.lr_scheduler.LambdaLR(r.opt, lambda s, w=int(wu): min(1, (s + 1) / w) * 0.5 * (1 + math.cos(math.pi * min(s, STEPS) / STEPS)))
-    print(f"{r.tag}: D={D} layers={L} lr={lr} warm-up={wu} on {r.dev}, {sum(p.numel() for p in r.model.parameters() if p.requires_grad) / 1e6:.2f}M trainable parameters", flush=True)
+    print(f"{r.tag}: {arch} D={D} layers={L} lr={lr} warm-up={wu} on {r.dev}, {sum(p.numel() for p in r.model.parameters() if p.requires_grad) / 1e6:.2f}M trainable parameters", flush=True)
     runs.append(r)
 ds = MoveDataset(lex, games_tr, seed=0, use_lex=False, kply=KPLY, tau=TAU, exch=EXCH, ei=True)
 dl = DataLoader(ds, batch_size=B, num_workers=NW_, collate_fn=collate_moves, persistent_workers=NW_ > 0, prefetch_factor=4 if NW_ > 0 else None)

@@ -37,7 +37,8 @@ print(f"{len(items)} of {len(keys)} sampled positions of games_{TEST} built (tea
 
 @torch.no_grad()
 def run(path):
-    sd = torch.load(path, map_location=dev); shape = net_shape(sd); model = PolicyNet(lex, use_lex=False, **shape).to(dev)
+    sd = torch.load(path, map_location=dev); model = make_policy(lex, sd).to(dev)   # PolicyNet or SqPolicyNet, from the checkpoint
+    shape = dict(D=model.D, layers=len(model.blocks) if hasattr(model, "blocks") else net_shape(sd)["layers"])
     res = model.load_state_dict(sd, strict=False); bad = [k for k in list(res.missing_keys) + list(res.unexpected_keys) if not k.startswith(("qh.", "vh."))]
     assert not bad, f"{path}: checkpoint does not fit the net: {bad[:5]}"
     model.eval(); rows = []

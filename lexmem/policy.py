@@ -258,3 +258,110 @@ class PolicyNet(nn.Module):
         x = torch.cat(toks, 1); pad = torch.cat(pads, 1)
         h = self.norm(self.tr(x, src_key_padding_mask=pad))
         return h, M
+
+# ---------------------------------------------------------------- the board as 225 square tokens (idea from Pawn, d3xvn/pawn)
+NG = 4               # leading tokens of SqPolicyNet: cls, rack, unseen, glob
+NCAT = 21            # move-square relations: 0 = none (exchange), 1 + 4 * along + perp (along 0..4, perp 0..3)
+
+def move_square_cat(mf):
+    """relation of every move token to every square: (B, M) move features -> (B, M, 225) long in 0..NCAT-1. along the move's line:
+    0 more than one square before its first square, 1 the square just before, 2 inside the word, 3 the square just after, 4 further
+    after; perp: distance across the line (0 = on the line, 1 = the next line, 2, 3 = 3 or more). Exchanges: 0 everywhere."""
+    r = (mf[..., 2] * 14).round().long(); c = (mf[..., 3] * 14).round().long(); L = (mf[..., 1] * 15).round().long()
+    vert = mf[..., 4] > 0.5; x = mf[..., XFLAG] > 0.5
+    sq = torch.arange(N * N, device=mf.device); si, sj = (sq // N)[None, None], (sq % N)[None, None]
+    r, c, L, vert = r[..., None], c[..., None], L[..., None], vert[..., None]
+    along = torch.where(vert, si - r, sj - c); perp = torch.where(vert, sj - c, si - r).abs().clamp_max(3)
+    a = torch.where(along < -1, 0, torch.where(along == -1, 1, torch.where(along < L, 2, torch.where(along == L, 3, 4))))
+    return torch.where(x[..., None] | (L == 0), 0, 1 + 4 * a + perp)
+
+class SqBlock(nn.Module):
+    """pre-norm transformer layer, the math of nn.TransformerEncoderLayer(norm_first=True, ReLU, dropout 0), plus an additive
+    attention bias (or a key-padding mask)."""
+    def __init__(self, D, H):
+        super().__init__()
+        self.H = H; self.n1 = nn.LayerNorm(D); self.qkv = nn.Linear(D, 3 * D); self.proj = nn.Linear(D, D)
+        self.n2 = nn.LayerNorm(D); self.ff = nn.Sequential(nn.Linear(D, 4 * D), nn.ReLU(), nn.Linear(4 * D, D))
+    def forward(self, x, mask):
+        B, S, D = x.shape
+        q, k, v = self.qkv(self.n1(x)).view(B, S, 3, self.H, D // self.H).permute(2, 0, 3, 1, 4)
+        if mask.dtype != torch.bool: mask = mask.to(q.dtype)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        x = x + self.proj(a.transpose(1, 2).reshape(B, S, D))
+        return x + self.ff(self.n2(x))
+
+class SqPolicyNet(nn.Module):
+    """PolicyNet with the board as 225 square tokens instead of one CNN token. Square token = the reference's two 3x3 conv layers
+    (letters + premium squares, 64 channels per square) -> D, + the row and column embeddings the move tokens use. Sequence: cls,
+    rack, unseen, glob, 225 squares, the moves. geo=True adds learned attention biases per layer and head (Pawn's geometric
+    attention bias, adapted): square -> square by relative offset (29 x 29), move <-> square by how the square lies relative to the
+    move's word (move_square_cat: inside, the end squares, the neighbouring lines, ...). The biases start at zero, so geo=True and
+    geo=False start from the same net. No lexicon branch."""
+    def __init__(self, lex, D=256, layers=3, geo=True, H=4):
+        super().__init__()
+        self.D, self.use_lex, self.geo, self.H = D, False, geo, H
+        self.wenc = WordEncoder(lex, D, slot=False)
+        self.bemb = nn.Embedding(27, 32)
+        self.cnn = nn.Sequential(nn.Conv2d(32 + 5, 64, 3, padding=1), nn.GELU(), nn.Conv2d(64, 64, 3, padding=1), nn.GELU())
+        self.sq_in = nn.Linear(64, D)
+        self.register_buffer("prem", F.one_hot(torch.tensor(PREM), 5).permute(2, 0, 1).float()[None])
+        self.rack = nn.Linear(27, D); self.unseen = nn.Linear(27, D); self.glob = nn.Linear(3, D)
+        self.mfeat = nn.Linear(MF + 27, D); self.remb = nn.Embedding(15, D); self.cemb = nn.Embedding(15, D)
+        self.ttype = nn.Parameter(torch.randn(6, D) * 0.02); self.cls = nn.Parameter(torch.randn(1, 1, D) * 0.02)
+        self.blocks = nn.ModuleList(SqBlock(D, H) for _ in range(layers)); self.norm = nn.LayerNorm(D)
+        self.pol = nn.Linear(D, 1); self.val = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.Linear(D, 1))
+        self.qh = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.Linear(D, 2)); self.vh = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.Linear(D, 2))
+        ij = torch.arange(N * N); rel = ((ij[None] // N - ij[:, None] // N) + N - 1) * (2 * N - 1) + (ij[None] % N - ij[:, None] % N) + N - 1
+        self.register_buffer("rel", rel, persistent=False)            # (225, 225): query square -> key square offset index
+        self.register_buffer("sqr", (ij // N).clone(), persistent=False); self.register_buffer("sqc", (ij % N).clone(), persistent=False)
+        if geo:
+            self.geo_ss = nn.Parameter(torch.zeros(layers, H, (2 * N - 1) ** 2))
+            self.geo_ms = nn.Parameter(torch.zeros(layers, H, NCAT)); self.geo_sm = nn.Parameter(torch.zeros(layers, H, NCAT))
+    def forward(self, b, with_moves=True):
+        h, M = self._encode(b, with_moves)
+        if not with_moves: return None, self.val(h[:, 0]).squeeze(-1)
+        return self.pol(h[:, -M:]).squeeze(-1).masked_fill(~b["valid"], -1e4), self.val(h[:, 0]).squeeze(-1)
+    def qv(self, b, with_moves=True):
+        h, M = self._encode(b, with_moves); v = self.vh(h[:, 0])
+        if not with_moves: return None, v
+        return self.qh(h[:, -M:]), v
+    def heads(self, b):
+        h, M = self._encode(b, True); hm = h[:, -M:]
+        return self.pol(hm).squeeze(-1).masked_fill(~b["valid"], -1e4), self.qh(hm), self.vh(h[:, 0])
+    def _encode(self, b, with_moves=True):
+        B = b["rack"].shape[0]; M = b["widx"].shape[1] if with_moves else 0; P = N * N; S = NG + P + M; dev_ = b["rack"].device
+        board = self.bemb(b["board"]).permute(0, 3, 1, 2); board = torch.cat([board, self.prem.expand(B, -1, -1, -1)], 1)
+        sq = self.sq_in(self.cnn(board).flatten(2).transpose(1, 2)) + self.remb(self.sqr) + self.cemb(self.sqc) + self.ttype[0]
+        toks = [self.cls.expand(B, -1, -1), torch.stack([self.rack(b["rack"] / 3) + self.ttype[1], self.unseen(b["unseen"] / 12) + self.ttype[2],
+                                                          self.glob(b["glob"]) + self.ttype[3]], 1), sq]
+        if with_moves:
+            wk = self.wenc(b["widx"]) * (1 - b["mf"][..., XFLAG:XFLAG + 1])
+            toks.append(wk + self.mfeat(torch.cat([b["mf"], b["leave"] / 3], -1)) + self.remb((b["mf"][..., 2] * 14).round().long())
+                        + self.cemb((b["mf"][..., 3] * 14).round().long()) + self.ttype[4])
+        x = torch.cat(toks, 1)
+        keypad = torch.zeros(B, S, dtype=torch.bool, device=dev_)
+        if with_moves: keypad[:, NG + P:] = ~b["valid"]
+        cat = move_square_cat(b["mf"]) if (self.geo and with_moves) else None
+        for l, blk in enumerate(self.blocks):
+            if not self.geo:
+                mask = ~keypad[:, None, None, :]                       # True = attend
+            else:
+                mask = x.new_zeros(B, self.H, S, S, dtype=torch.float32)
+                mask[:, :, NG:NG + P, NG:NG + P] = self.geo_ss[l][:, self.rel]
+                if with_moves:
+                    mask[:, :, NG + P:, NG:NG + P] = self.geo_ms[l][:, cat].transpose(0, 1)                    # move queries -> square keys
+                    mask[:, :, NG:NG + P, NG + P:] = self.geo_sm[l][:, cat].permute(1, 0, 3, 2)                # square queries -> move keys
+                mask = mask.masked_fill(keypad[:, None, None, :], float("-inf"))
+            x = blk(x, mask)
+        return self.norm(x), M
+
+def make_policy(lex, sd=None, use_lex=False, arch=None, D=256, layers=3):
+    """the policy net for a checkpoint (state dict sd; its kind, width and depth are read from it) or, without sd, a new one of
+    arch 'ref' (PolicyNet), 'sq' (SqPolicyNet, geo=False) or 'sqgeo' (SqPolicyNet, geo=True)."""
+    if sd is not None:
+        if "sq_in.weight" in sd:
+            return SqPolicyNet(lex, D=int(sd["cls"].shape[-1]), layers=1 + max(int(k.split(".")[1]) for k in sd if k.startswith("blocks.")), geo="geo_ss" in sd)
+        return PolicyNet(lex, use_lex=use_lex, **net_shape(sd))
+    if arch in (None, "ref"): return PolicyNet(lex, D=D, layers=layers, use_lex=use_lex)
+    assert not use_lex and arch in ("sq", "sqgeo"), arch
+    return SqPolicyNet(lex, D=D, layers=layers, geo=arch == "sqgeo")

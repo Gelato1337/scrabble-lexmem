@@ -1105,6 +1105,22 @@ bag) whose deterministic playout against HastyBot (solver for us afterwards) end
 | Empty bag | 2954 | +1.03 ± 0.18 | +1.03 ± 0.18 | +4.4 ± 0.2 | 29 / 0 | +4.0 ± 0.7 (n=762) |
 | One tile in the bag | 250 | +5.50 ± 0.85 | +5.40 ± 1.53 | +13.3 ± 1.0 | 14 / 1 | +17.9 ± 2.5 (n=66) |
 
-- Not yet clean: the solver often hit its 5 s limit (thousands of time-outs in the logs), so part of the gain may make up for a
-  time-starved solver rather than exploit the opponent. Check with 30 s per move on the first 300 / 100 positions: job 24147957.
+- The solver often hit its 5 s limit (thousands of time-outs in the logs), so part of the gain could make up for a time-starved
+  solver rather than exploit the opponent. Hence the check below with 30 s per move.
 - 1.6 % of empty-bag positions failed (a panic in the tool), 2 of 252 with a tile in the bag.
+
+**30 s check** (job 24147957, CPU, 34 min): the same tool and measures with 30 s per solver move, on the first 300 empty-bag and
+the first 100 one-tile positions above:
+
+| Position | n | Win-% gain per position | On the true bag tile | Spread gain | Loss → win / win → loss | Close (solver within 30) |
+|---|---|---|---|---|---|---|
+| Empty bag | 300 | +0.67 ± 0.47 | +0.67 ± 0.47 | +2.32 ± 0.37 | 2 / 0 | +3.2 ± 2.3 (n=62) |
+| One tile in the bag | 100 | +4.07 ± 1.17 | +1.00 ± 1.74 | +13.8 ± 2.2 | 2 / 1 | +18.3 ± 5.6 (n=15) |
+
+- Paired with the 5 s run on the same positions: the best response's own results do not change with the solver's time; the
+  solver's do (+0.34 ± 0.34 win-% with an empty bag, +1.02 ± 1.02 with one tile). About a third of the 5 s empty-bag gain was the
+  time-starved solver (1.02 → 0.68 win-% on these positions).
+- What survives: about +2.3 points of spread per empty-bag endgame (six standard errors) and a large gain with one tile in the
+  bag over the 8 possible tiles (+4.1 ± 1.2 win-%; on the true tile alone +1.0 ± 1.7, too few positions to tell).
+- Not yet measured in games: the next test is the best response inside our player for its last moves, paired games against
+  HastyBot (CPU).
