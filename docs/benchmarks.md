@@ -1124,3 +1124,21 @@ the first 100 one-tile positions above:
   bag over the 8 possible tiles (+4.1 ± 1.2 win-%; on the true tile alone +1.0 ± 1.7, too few positions to tell).
 - Not yet measured in games: the next test is the best response inside our player for its last moves, paired games against
   HastyBot (CPU).
+
+**The board as 225 square tokens** (idea from the Pawn chess net: one token per square + learned geometric attention biases;
+`lexmem/policy.py` SqPolicyNet, `lumi/sq_sweep.sh`; GPU job 24285184, 3.0 h, about 6 GPU-h). The reference squeezes the board into
+one CNN token, so a move cannot attend to the squares it covers or opens. Two nets on the reference's recipe and batch stream
+(width 256, 3 layers, LR 3e-4, 30,000 steps of 48, simsoft_0–30): square tokens without attention biases (`sq`), and with learned
+biases square → square by relative offset and move ↔ square by where the square lies relative to the word (`sqgeo`). Same 5000
+held-out teacher plays of simsoft_31 as the size sweep, paired with the reference:
+
+| Net | Parameters | Agreement | vs reference | Teacher-estimated loss | vs reference | Late (bag 8–30) | Bag ≤ 7 |
+|---|---|---|---|---|---|---|---|
+| Reference (one board token) | 4.0M | 65.5 % | | 0.611 | | 61.9 %, 0.543 | 31.7 %, 3.429 |
+| Square tokens, no biases | 3.1M | 64.7 % | −0.76 ± 0.48 | 0.613 | +0.002 ± 0.017 | 59.7 %, 0.581 | 32.0 %, 3.406 |
+| Square tokens + biases | 3.1M | 65.5 % | +0.04 ± 0.46 | 0.599 | −0.012 ± 0.018 | 61.1 %, 0.565 | 32.5 %, 3.360 |
+
+- Null: neither net differs from the reference by more than two standard errors on either measure; the biases are worth
+  +0.8 points of agreement over plain square tokens. Training loss at step 30,000 2.074 / 2.071 (reference 2.082).
+- So the one-token board is not what holds the net back, at least not as the teacher's labels measure it. Games not run (the
+  gate was a clear stage-1 gain).
